@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Seamless Loop Maker (ffmpeg.wasm)</title>
+<style>
+  body{font-family:system-ui,sans-serif;max-width:720px;margin:2rem auto;padding:0 1rem}
+  label{display:block;margin:.8rem 0 .2rem}
+  button{margin-top:1rem;padding:.6rem 1.2rem}
+  progress{width:100%;margin-top:1rem}
+  video{width:100%;margin-top:1rem}
+  pre{background:#111;color:#0f0;padding:.6rem;max-height:160px;overflow:auto;font-size:12px}
+</style>
+</head>
+<body>
+<h2>Seamless Loop Maker</h2>
+<p>
+This is a web based version of following ffmpeg command.  It makes the end of the video a cross fade effect and making it looks like a seamless loop video.  If you want to have faster performance, you can download ffmpeg and run this command locally on your machine.
+</p>
+<pre id="cmd" style="background:#f4f4f4;color:#111;white-space:pre-wrap">ffmpeg -i input.mp4 -filter_complex "[0:v]split[main][copy];  [copy]trim=0:1.5,setpts=PTS-STARTPTS[tail];  [main][tail]xfade=transition=fade:duration=1.5:offset=18.52,trim=start=1.5,setpts=PTS-STARTPTS[v]" -map "[v]" -c:v libx264 -crf 18 -pix_fmt yuv420p -an output_loop.mp4</pre>
+<input type="file" id="file" accept="video/*">
+
+<label>Crossfade duration (seconds)</label>
+<input type="number" id="fade" value="3" step="0.1" min="0.1">
+
+<label>CRF (0-51, lower = better quality, larger file size)</label>
+<input type="number" id="crf" value="18" min="0" max="51">
+
+<br>
+<button id="run" disabled>Create loop</button>
+<progress id="bar" value="0" max="1" hidden></progress>
+<p id="status">Loading ffmpeg core…</p>
+
+<video id="out" controls loop autoplay muted hidden></video>
+<p><a id="dl" hidden>Download loop video</a></p>
+<pre id="log"></pre>
+
+<script src="scripts/ffmpeg.js"></script>
+<script src="scripts/index.js"></script>
+<script>
+const { FFmpeg } = FFmpegWASM;
+const { fetchFile, toBlobURL } = FFmpegUtil;
+const $ = id => document.getElementById(id);
+const ffmpeg = new FFmpeg();
+
+ffmpeg.on("log", ({ message }) => {
+  $("log").textContent += message + "\n";
+  $("log").scrollTop = $("log").scrollHeight;
+});
+ffmpeg.on("progress", ({ progress }) => {
+  $("bar").value = Math.min(Math.max(progress, 0), 1);
+});
+
+async function init() {
+  const base = "scripts";
+  await ffmpeg.load({
+    coreURL: await toBlobURL(`${base}/ffmpeg-core.js`, "text/javascript"),
+    wasmURL: await toBlobURL(`${base}/ffmpeg-core.wasm`, "application/wasm"),
+  });
+  $("status").textContent = "Ready. Choose a video.";
+  $("run").disabled = false;
+}
+
+function getDuration(file) {
+  return new Promise((resolve, reject) => {
+    const v = document.createElement("video");
+    v.preload = "metadata";
+    v.onloadedmetadata = () => { URL.revokeObjectURL(v.src); resolve(v.duration); };
+    v.onerror = () => reject(new Error("Cannot read video metadata"));
+    v.src = URL.createObjectURL(file);
+  });
+}
+
+$("run").onclick = async () => {
+  const file = $("file").files[0];
+  if (!file) return alert("Please choose a video first.");
+
+  const fade = parseFloat($("fade").value);
+  const crf = parseInt($("crf").value, 10);
+  const duration = await getDuration(file);
+  if (duration <= fade * 2) return alert("Video is too short for this fade duration.");
+  const offset = (duration - fade).toFixed(3);
+
+  $("run").disabled = true;
+  $("bar").hidden = false;
+  $("bar").value = 0;
+  $("log").textContent = "";
+  $("status").textContent = `Processing… (duration ${duration.toFixed(2)}s, offset ${offset}s)`;
+
+  try {
+    await ffmpeg.writeFile("input.mp4", await fetchFile(file));
+
+    const filter =
+      `[0:v]split[main][copy];` +
+      `[copy]trim=0:${fade},setpts=PTS-STARTPTS[tail];` +
+      `[main][tail]xfade=transition=fade:duration=${fade}:offset=${offset},` +
+      `trim=start=${fade},setpts=PTS-STARTPTS[v]`;
+
+    const code = await ffmpeg.exec([
+      "-i", "input.mp4",
+      "-filter_complex", filter,
+      "-map", "[v]",
+      "-c:v", "libx264", "-crf", String(crf),
+      "-pix_fmt", "yuv420p",
+      "-an",
+      "output.mp4",
+    ]);
+    if (code !== 0) throw new Error("ffmpeg exited with code " + code);
+
+    const data = await ffmpeg.readFile("output.mp4");
+    const url = URL.createObjectURL(new Blob([data.buffer], { type: "video/mp4" }));
+
+    $("out").src = url;
+    $("out").hidden = false;
+    $("dl").href = url;
+    $("dl").download = file.name.replace(/\.[^.]+$/, "") + "_loop.mp4";
+    $("dl").textContent = "Download " + $("dl").download;
+    $("dl").hidden = false;
+    $("status").textContent = "Done.";
+
+    await ffmpeg.deleteFile("input.mp4");
+    await ffmpeg.deleteFile("output.mp4");
+  } catch (e) {
+    console.error(e);
+    $("status").textContent = "Error: " + e.message;
+  } finally {
+    $("run").disabled = false;
+  }
+};
+
+init().catch(e => $("status").textContent = "Failed to load ffmpeg: " + e.message);
+</script>
+</body>
+</html>
