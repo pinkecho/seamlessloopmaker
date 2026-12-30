@@ -10,23 +10,53 @@
   progress{width:100%;margin-top:1rem}
   video{width:100%;margin-top:1rem}
   pre{background:#111;color:#0f0;padding:.6rem;max-height:160px;overflow:auto;font-size:12px}
+  #info{color:#555;font-size:.9rem;margin:.3rem 0}
 </style>
 </head>
 <body>
 <h2>Seamless Loop Maker</h2>
 <p>
-This is a web based version of following ffmpeg command.  It makes the end of the video a cross fade effect and making it looks like a seamless loop video.  If you want to have faster performance, you can download ffmpeg and run this command locally on your machine.
+This is a web based version of an ffmpeg command. It can slow the video down, optionally generate in-between frames for smoother slow motion, and then cross fades the end of the video into its start so it looks like a seamless loop. For faster performance, download ffmpeg and run the command shown below on your own machine.
 </p>
-<pre id="cmd" style="background:#f4f4f4;color:#111;white-space:pre-wrap">ffmpeg -i input.mp4 -filter_complex "[0:v]split[main][copy];  [copy]trim=0:1.5,setpts=PTS-STARTPTS[tail];  [main][tail]xfade=transition=fade:duration=1.5:offset=18.52,trim=start=1.5,setpts=PTS-STARTPTS[v]" -map "[v]" -c:v libx264 -crf 18 -pix_fmt yuv420p -an output_loop.mp4</pre>
+
 <input type="file" id="file" accept="video/*">
 
-<label>Crossfade duration (seconds)</label>
+<label>Playback speed: <b id="speedVal">100</b>% of original (10 – 100)</label>
+<input type="range" id="speed" min="10" max="100" step="1" value="100" style="width:100%">
+
+<label>Crossfade duration (seconds, measured on the final video)</label>
 <input type="number" id="fade" value="3" step="0.1" min="0.1">
 
 <label>CRF (0-51, lower = better quality, larger file size)</label>
 <input type="number" id="crf" value="18" min="0" max="51">
 
-<br>
+<label>Encoder preset (faster = quicker, larger file)</label>
+<select id="preset">
+  <option value="ultrafast">ultrafast</option>
+  <option value="veryfast" selected>veryfast</option>
+  <option value="faster">faster</option>
+  <option value="medium">medium</option>
+  <option value="slow">slow</option>
+</select>
+
+<label>Max height (px, 0 = keep original). Smaller (e.g. 720) = much faster</label>
+<input type="number" id="maxh" value="0" min="0" step="2">
+
+<label>Output frame rate (fps)</label>
+<input type="number" id="fps" value="30" min="1" max="120">
+
+<label>Frame filling when slowed</label>
+<select id="interpMode">
+  <option value="none">Off (duplicate frames, fastest)</option>
+  <option value="blend">Fast (frame blend)</option>
+  <option value="mci">Smooth (motion compensated, slow)</option>
+</select>
+
+<p id="info"></p>
+
+<label>FFmpeg command</label>
+<pre id="cmd" style="background:#f4f4f4;color:#111;white-space:pre-wrap"></pre>
+
 <button id="run" disabled>Create loop</button>
 <progress id="bar" value="0" max="1" hidden></progress>
 <p id="status">Loading ffmpeg core…</p>
@@ -42,11 +72,19 @@ const { FFmpeg } = FFmpegWASM;
 const { fetchFile, toBlobURL } = FFmpegUtil;
 const $ = id => document.getElementById(id);
 const ffmpeg = new FFmpeg();
+let srcDuration = null;
 
-ffmpeg.on("log", ({ message }) => {
-  $("log").textContent += message + "\n";
-  $("log").scrollTop = $("log").scrollHeight;
-});
+// Throttled log: buffer lines and flush twice a second
+let logBuf = [];
+ffmpeg.on("log", ({ message }) => { logBuf.push(message); });
+setInterval(() => {
+  if (!logBuf.length) return;
+  const el = $("log");
+  el.textContent = (el.textContent + logBuf.join("\n") + "\n").slice(-8000);
+  el.scrollTop = el.scrollHeight;
+  logBuf = [];
+}, 500);
+
 ffmpeg.on("progress", ({ progress }) => {
   $("bar").value = Math.min(Math.max(progress, 0), 1);
 });
@@ -71,43 +109,115 @@ function getDuration(file) {
   });
 }
 
+function getSettings() {
+  const pct = parseInt($("speed").value, 10);
+  return {
+    pct,
+    factor: 100 / pct,
+    fade: parseFloat($("fade").value),
+    crf: parseInt($("crf").value, 10),
+    preset: $("preset").value,
+    maxh: parseInt($("maxh").value, 10) || 0,
+    fps: parseInt($("fps").value, 10),
+    interpMode: $("interpMode").value,
+  };
+}
+
+function interpFilter(mode, fps) {
+  if (mode === "blend") return `minterpolate=fps=${fps}:mi_mode=blend`;
+  if (mode === "mci")   return `minterpolate=fps=${fps}:mi_mode=mci:mc_mode=obmc:me_mode=bidir:me=hexbs`;
+  return `fps=${fps}`;
+}
+
+function buildArgs(s, duration) {
+  const finalDur = duration != null ? duration * s.factor : null;
+  const offset = finalDur != null ? (finalDur - s.fade).toFixed(3) : "<final length - fade>";
+
+  const pre = [];
+  if (s.maxh > 0) pre.push(`scale=-2:'min(${s.maxh},ih)'`);
+  if (s.pct < 100) {
+    pre.push(`setpts=${s.factor.toFixed(4)}*PTS`);
+    pre.push(interpFilter(s.interpMode, s.fps));
+  }
+  const head = pre.length
+    ? `[0:v]${pre.join(",")},split[main][copy];`
+    : `[0:v]split[main][copy];`;
+
+  const filter =
+    head +
+    `[copy]trim=0:${s.fade},setpts=PTS-STARTPTS[tail];` +
+    `[main][tail]xfade=transition=fade:duration=${s.fade}:offset=${offset},` +
+    `trim=start=${s.fade},setpts=PTS-STARTPTS[v]`;
+
+  return [
+    "-i", "input.mp4",
+    "-filter_complex", filter,
+    "-map", "[v]",
+    "-c:v", "libx264", "-preset", s.preset, "-crf", String(s.crf),
+    "-pix_fmt", "yuv420p",
+    "-an",
+    "output.mp4",
+  ];
+}
+
+function refresh() {
+  const s = getSettings();
+  $("speedVal").textContent = s.pct;
+  $("interpMode").disabled = s.pct >= 100;
+  $("fps").disabled = s.pct >= 100;
+
+  const name = $("file").files[0]?.name || "input.mp4";
+  const args = buildArgs(s, srcDuration).map(a => /[\s\[\];'(),]/.test(a) ? `"${a}"` : a);
+  args[1] = name;
+  $("cmd").textContent = "ffmpeg " + args.join(" ");
+
+  if (srcDuration != null) {
+    const fin = srcDuration * s.factor;
+    $("info").textContent =
+      `Original ${srcDuration.toFixed(2)}s → slowed ${fin.toFixed(2)}s → final loop ≈ ${(fin - s.fade).toFixed(2)}s`;
+  } else {
+    $("info").textContent = "";
+  }
+}
+
+["speed", "fade", "crf", "preset", "maxh", "fps", "interpMode"]
+  .forEach(id => $(id).addEventListener("input", refresh));
+
+$("file").addEventListener("change", async e => {
+  const f = e.target.files[0];
+  srcDuration = f ? await getDuration(f).catch(() => null) : null;
+  refresh();
+});
+refresh();
+
 $("run").onclick = async () => {
   const file = $("file").files[0];
   if (!file) return alert("Please choose a video first.");
 
-  const fade = parseFloat($("fade").value);
-  const crf = parseInt($("crf").value, 10);
+  const s = getSettings();
   const duration = await getDuration(file);
-  if (duration <= fade * 2) return alert("Video is too short for this fade duration.");
-  const offset = (duration - fade).toFixed(3);
+  const finalDur = duration * s.factor;
+  if (finalDur <= s.fade * 2) {
+    return alert(`The slowed video is ${finalDur.toFixed(2)}s, too short for a ${s.fade}s crossfade.`);
+  }
 
   $("run").disabled = true;
   $("bar").hidden = false;
   $("bar").value = 0;
   $("log").textContent = "";
-  $("status").textContent = `Processing… (duration ${duration.toFixed(2)}s, offset ${offset}s)`;
+  logBuf = [];
+  $("status").textContent =
+    `Processing… (slowed length ${finalDur.toFixed(2)}s, offset ${(finalDur - s.fade).toFixed(3)}s)`;
 
   try {
     await ffmpeg.writeFile("input.mp4", await fetchFile(file));
 
-    const filter =
-      `[0:v]split[main][copy];` +
-      `[copy]trim=0:${fade},setpts=PTS-STARTPTS[tail];` +
-      `[main][tail]xfade=transition=fade:duration=${fade}:offset=${offset},` +
-      `trim=start=${fade},setpts=PTS-STARTPTS[v]`;
-
-    const code = await ffmpeg.exec([
-      "-i", "input.mp4",
-      "-filter_complex", filter,
-      "-map", "[v]",
-      "-c:v", "libx264", "-crf", String(crf),
-      "-pix_fmt", "yuv420p",
-      "-an",
-      "output.mp4",
-    ]);
+    const code = await ffmpeg.exec(buildArgs(s, duration));
     if (code !== 0) throw new Error("ffmpeg exited with code " + code);
 
     const data = await ffmpeg.readFile("output.mp4");
+
+    if ($("out").src) URL.revokeObjectURL($("out").src);
     const url = URL.createObjectURL(new Blob([data.buffer], { type: "video/mp4" }));
 
     $("out").src = url;
@@ -117,13 +227,12 @@ $("run").onclick = async () => {
     $("dl").textContent = "Download " + $("dl").download;
     $("dl").hidden = false;
     $("status").textContent = "Done.";
-
-    await ffmpeg.deleteFile("input.mp4");
-    await ffmpeg.deleteFile("output.mp4");
   } catch (e) {
     console.error(e);
     $("status").textContent = "Error: " + e.message;
   } finally {
+    try { await ffmpeg.deleteFile("input.mp4"); } catch {}
+    try { await ffmpeg.deleteFile("output.mp4"); } catch {}
     $("run").disabled = false;
   }
 };
